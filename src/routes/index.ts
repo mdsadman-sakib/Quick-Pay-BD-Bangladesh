@@ -20,6 +20,7 @@ import transactionRoutes from './transactionRoutes';
 import push from './pushRoutes';
 import exchangeRateRoutes from './exchangeRateRoutes';
 import giftBox from './giftBoxRoutes';
+import bannerRoutes from './../routes/bannerroute';                  // 👈 NEW
 
 const r = Router();
 
@@ -43,6 +44,7 @@ r.use('/exchange-rates', exchangeRateRoutes);
 r.use('/gift-box', giftBox);
 r.use('/content', content);
 r.use('/push', push);
+r.use('/banners', bannerRoutes);             // 👈 NEW (public + /admin subroutes)
 
 // ── ADMIN ──
 // ⚠️ ORDER: specific route আগে

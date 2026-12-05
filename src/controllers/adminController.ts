@@ -11,6 +11,7 @@ import Transaction from '../models/Transaction';
 import AddMoneyRequest from '../models/AddMoneyRequest';
 import TransactionLimit from '../models/TransactionLimit';
 import Commission from '../models/Commission';
+import Notification from '../models/Notification'; // ✅ NEW
 import { AppError } from '../utils/AppError';
 import { paginate } from '../utils/pagination';
 import * as adminWallet from '../services/adminWalletService';
@@ -40,6 +41,25 @@ const INSTANT_DEBIT_TYPES = [
 ];
 
 // ─────────────────────────────────────────────────────────────
+// HELPER: Notification type → Activity type
+// ─────────────────────────────────────────────────────────────
+function mapNotifTypeToActivity(notifType: string): string {
+  const map: Record<string, string> = {
+    NEW_USER: 'USER_REGISTERED',
+    NEW_ADMIN: 'ADMIN_CREATED',
+    ADD_MONEY_REQUEST: 'TRANSACTION_CREATED',
+    SEND_MONEY_REQUEST: 'TRANSACTION_CREATED',
+    WITHDRAW_REQUEST: 'TRANSACTION_CREATED',
+    GIFT_BOX_CLAIM: 'TRANSACTION_CREATED',
+    TRANSACTION_APPROVED: 'TRANSACTION_APPROVED',
+    TRANSACTION_REJECTED: 'TRANSACTION_REJECTED',
+    SUPPORT_TICKET: 'SUPPORT_TICKET',
+    SECURITY: 'SECURITY',
+  };
+  return map[notifType] || 'ACTIVITY';
+}
+
+// ─────────────────────────────────────────────────────────────
 // 1. DASHBOARD
 // ─────────────────────────────────────────────────────────────
 export const dashboard = asyncHandler(async (_req: Request, res: Response) => {
@@ -66,33 +86,81 @@ export const dashboard = asyncHandler(async (_req: Request, res: Response) => {
   ]);
 
   const totalBalance =
-    (await Wallet.aggregate([{ $group: { _id: null, sum: { $sum: '$availableBalance' } } }]))[0]
-      ?.sum || 0;
+    (await Wallet.aggregate([
+      { $group: { _id: null, sum: { $sum: '$availableBalance' } } },
+    ]))[0]?.sum || 0;
 
-  const recentUsers = await User.find().sort({ createdAt: -1 }).limit(5);
+  // ═══════════════════════════════════════════
+  // ✅ 1. Recent users
+  // ═══════════════════════════════════════════
+  const recentUsers = await User.find()
+    .sort({ createdAt: -1 })
+    .limit(10)
+    .lean();
+
+  // ✅ 2. Recent transactions
   const recentTxns = await Transaction.find()
     .sort({ createdAt: -1 })
-    .limit(5)
-    .populate('senderId', 'fullName');
+    .limit(10)
+    .populate('senderId', 'fullName')
+    .lean();
 
+  // ✅ 3. Recent admin notifications
+  const recentAdminNotifs = await Notification.find({
+    recipientType: 'ADMIN',
+  })
+    .sort({ createdAt: -1 })
+    .limit(20)
+    .lean();
+
+  // ═══════════════════════════════════════════
+  // ✅ Merge সব একসাথে
+  // ═══════════════════════════════════════════
   const activities = [
+    // Users
     ...recentUsers.map((u: any) => ({
       id: u._id,
-      type: 'USER_CREATED',
-      title: 'New User Registered',
+      type: 'USER_REGISTERED',
+      title: '👤 New User Registered',
       message: `${u.fullName} (${u.phone}) created an account.`,
+      amount: undefined,
       date: u.createdAt,
     })),
+
+    // Transactions
     ...recentTxns.map((t: any) => ({
       id: t._id,
-      type: 'TRANSACTION',
-      title: `New ${t.type.replace(/_/g, ' ')}`,
-      message: `${t.senderId?.fullName || 'User'} requested ৳${t.amount / 100}.`,
+      type:
+        t.status === 'COMPLETED'
+          ? 'TRANSACTION_APPROVED'
+          : t.status === 'REJECTED'
+            ? 'TRANSACTION_REJECTED'
+            : 'TRANSACTION_CREATED',
+      title:
+        t.status === 'COMPLETED'
+          ? '✅ Transaction Completed'
+          : t.status === 'REJECTED'
+            ? '❌ Transaction Rejected'
+            : `📥 New ${t.type.replace(/_/g, ' ')} Request`,
+      message: `${t.senderId?.fullName || 'User'} — ৳${(t.amount / 100).toLocaleString('en-BD')}`,
+      amount: t.amount,
       date: t.createdAt,
     })),
+
+    // Admin notifications
+    ...recentAdminNotifs.map((n: any) => ({
+      id: n._id,
+      type: mapNotifTypeToActivity(n.type),
+      title: n.title,
+      message: n.body,
+      amount: n.meta?.amount,
+      date: n.createdAt,
+    })),
   ]
+    // ✅ Duplicate remove
+    .filter((v, i, arr) => arr.findIndex((x) => x.id === v.id) === i)
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-    .slice(0, 10);
+    .slice(0, 30);
 
   return ok(res, {
     totalUsers,
@@ -231,6 +299,18 @@ export const updateUserStatus = asyncHandler(async (req: Request, res: Response)
         { status },
       );
     }
+
+    // ✅ Admin notification
+    await notifyAdmin(
+      status === 'BLOCKED'
+        ? '🚫 User Blocked'
+        : status === 'SUSPENDED'
+          ? '⏸️ User Suspended'
+          : '✅ User Activated',
+      `${user.fullName} (${user.phone}) — ${reason || 'status changed'}`,
+      'SECURITY',
+      { userId: String(user._id), status },
+    );
   } catch (e: any) {
     console.error('[notify] user status push failed:', e.message);
   }
@@ -285,7 +365,6 @@ export const makeAdmin = asyncHandler(async (req: any, res: Response) => {
     throw new AppError('Only SUPER_ADMIN can create another SUPER_ADMIN', 403);
   }
 
-  // ✅ FIX: দুটো hash-ই explicitly select করা হয়েছে
   const user = await User.findById(id).select('+passwordHash +transactionPinHash');
   if (!user) throw new AppError('User not found', 404);
 
@@ -300,7 +379,6 @@ export const makeAdmin = asyncHandler(async (req: any, res: Response) => {
     ? await bcrypt.hash(password, 12)
     : (user as any).passwordHash;
 
-  // ✅ FIX: transactionPinHash আলাদা variable-এ — undefined হলেও crash করবে না
   const userPinHash = (user as any).transactionPinHash;
 
   const adminData: any = {
@@ -313,7 +391,6 @@ export const makeAdmin = asyncHandler(async (req: any, res: Response) => {
     createdBy: caller.sub,
   };
 
-  // ✅ FIX: PIN hash থাকলে সেট করুন, নাহলে pinSet=false (admin পরে set করবে)
   if (userPinHash) {
     adminData.adminPinHash = userPinHash;
     adminData.pinSet = true;
@@ -338,7 +415,6 @@ export const makeAdmin = asyncHandler(async (req: any, res: Response) => {
   };
   await user.save();
 
-  // ✅ Admin notification
   try {
     await notifyAdmin(
       '👑 নতুন Admin তৈরি হয়েছে',
@@ -507,7 +583,6 @@ export const createAdmin = asyncHandler(async (req: any, res: Response) => {
     createdBy: caller.sub,
   });
 
-  // ✅ Admin notification
   try {
     await notifyAdmin(
       '👑 নতুন Admin তৈরি হয়েছে',
@@ -668,7 +743,6 @@ export const approveTransaction = asyncHandler(async (req: any, res: Response) =
 
       await session.commitTransaction();
 
-      // ✅ User notifications
       try {
         if (txn.senderId) {
           await notify(
@@ -734,7 +808,6 @@ export const approveTransaction = asyncHandler(async (req: any, res: Response) =
 
       await session.commitTransaction();
 
-      // ✅ Notifications
       try {
         if (txn.senderId) {
           await notify(
@@ -794,7 +867,6 @@ export const approveTransaction = asyncHandler(async (req: any, res: Response) =
 
     await session.commitTransaction();
 
-    // ✅ Notification
     try {
       if (txn.senderId) {
         await notify(
@@ -825,9 +897,6 @@ export const approveTransaction = asyncHandler(async (req: any, res: Response) =
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// ✅ UPDATED: rejectTransaction — Bank-Style Messages
-// ═════════════════════════════════════════════════════════════
 export const rejectTransaction = asyncHandler(async (req: any, res: Response) => {
   const txnCheck = await Transaction.findById(req.params.id);
   if (!txnCheck) throw new AppError('Transaction not found', 404);
@@ -842,9 +911,6 @@ export const rejectTransaction = asyncHandler(async (req: any, res: Response) =>
     const txn = await Transaction.findById(req.params.id).session(session);
     if (!txn) throw new AppError('Transaction not found', 404);
 
-    // ─────────────────────────────────────────────────────────
-    // CASE 1: SEND_MONEY already COMPLETED → Reversal
-    // ─────────────────────────────────────────────────────────
     if (txn.type === 'SEND_MONEY' && txn.status === 'COMPLETED') {
       const senderWallet = await Wallet.findOne({
         userId: txn.senderId,
@@ -895,7 +961,6 @@ export const rejectTransaction = asyncHandler(async (req: any, res: Response) =>
 
       await session.commitTransaction();
 
-      // ✅ Bank-style notifications
       try {
         const formattedAmount = (txn.amount / 100).toLocaleString('en-BD');
 
@@ -919,7 +984,6 @@ export const rejectTransaction = asyncHandler(async (req: any, res: Response) =>
           );
         }
 
-        // Internal admin notification
         await notifyAdmin(
           '↩️ Transaction Reversed',
           `৳${formattedAmount} — ${reason}`,
@@ -937,9 +1001,6 @@ export const rejectTransaction = asyncHandler(async (req: any, res: Response) =>
       );
     }
 
-    // ─────────────────────────────────────────────────────────
-    // CASE 2: PENDING transaction → Reject + Refund
-    // ─────────────────────────────────────────────────────────
     if (txn.status !== 'PENDING') {
       throw new AppError('Transaction cannot be rejected', 400);
     }
@@ -977,7 +1038,6 @@ export const rejectTransaction = asyncHandler(async (req: any, res: Response) =>
 
     await session.commitTransaction();
 
-    // ✅ Bank-style notifications (no "admin" wording)
     try {
       const formattedAmount = (txn.amount / 100).toLocaleString('en-BD');
       const serviceName = txn.type.replace(/_/g, ' ').toLowerCase();
@@ -995,7 +1055,6 @@ export const rejectTransaction = asyncHandler(async (req: any, res: Response) =>
         );
       }
 
-      // Internal admin notification (with actual reason)
       await notifyAdmin(
         '❌ Transaction Rejected',
         `৳${formattedAmount} — ${reason}`,
@@ -1046,6 +1105,19 @@ export const adjustWallet = asyncHandler(async (req: any, res: Response) => {
     reason,
     transactionRef,
   });
+
+  // ✅ Admin notification
+  try {
+    await notifyAdmin(
+      direction === 'CREDIT' ? '💰 Wallet Credited' : '💸 Wallet Debited',
+      `৳${(amount / 100).toLocaleString('en-BD')} ${direction === 'CREDIT' ? 'added to' : 'removed from'} user wallet — ${reason || 'adjustment'}`,
+      'WALLET_ADJUST',
+      { userId, amount, direction },
+    );
+  } catch (e: any) {
+    console.error('[notify] wallet adjust push failed:', e.message);
+  }
+
   return ok(res, result, 'Wallet adjusted');
 });
 
@@ -1112,7 +1184,7 @@ export const deleteCommission = asyncHandler(async (req: Request, res: Response)
 });
 
 // ═════════════════════════════════════════════════════════════
-// 7. ✅ GIFT BOX MANAGEMENT
+// 7. GIFT BOX MANAGEMENT
 // ═════════════════════════════════════════════════════════════
 
 export const createGiftBox = asyncHandler(async (req: any, res: Response) => {
