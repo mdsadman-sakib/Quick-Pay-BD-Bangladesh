@@ -1,7 +1,7 @@
 export const USER_STATUS = ['PENDING', 'ACTIVE', 'SUSPENDED', 'BLOCKED'] as const;
 export type UserStatus = typeof USER_STATUS[number];
 
-// ✅ সব রোল যোগ করা — অ্যাডমিন প্যানেলের সাথে মিলিয়ে
+
 export const ADMIN_ROLES = [
   'SUPER_ADMIN',
   'MANAGER',
